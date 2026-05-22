@@ -6,6 +6,7 @@ LOG_DIR="${APP_DIR}/logs"
 BACKUP_ROOT="${APP_DIR}/backups/stepfun-codex-adapter"
 ADAPTER="${APP_DIR}/stepfun_codex_adapter.py"
 ADAPTER_CONFIG="${APP_DIR}/stepfun-codex-adapter-config.json"
+MODEL_CATALOG="${APP_DIR}/stepfun-codex-model-catalog.json"
 STATE_FILE="${APP_DIR}/stepfun-codex-adapter-state.json"
 DB="${APP_DIR}/cc-switch.db"
 CODEX_DIR="${HOME}/.codex"
@@ -158,6 +159,8 @@ write_adapter() {
   cat > "$ADAPTER" <<'PYADAPTER'
 #!/usr/bin/env python3
 import json
+import os
+import sqlite3
 import socket
 import time
 import traceback
@@ -171,6 +174,25 @@ from pathlib import Path
 HOST = "127.0.0.1"
 PORT = 18667
 CONFIG_PATH = Path.home() / ".cc-switch" / "stepfun-codex-adapter-config.json"
+DB_PATH = Path.home() / ".cc-switch" / "cc-switch.db"
+
+
+def load_saved_api_key():
+    if not DB_PATH.exists():
+        return None
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute(
+                """
+                select json_extract(settings_config, '$.auth.OPENAI_API_KEY')
+                from providers
+                where app_type = 'codex' and id = 'stepfun-codex-adapter'
+                limit 1
+                """
+            ).fetchone()
+        return row[0] if row and row[0] else None
+    except sqlite3.Error:
+        return None
 
 
 def load_config():
@@ -186,6 +208,7 @@ def load_config():
         "upstream": data.get("upstream") or "https://api.stepfun.com/v1/chat/completions",
         "model": data.get("model") or "step-3.5-flash-2603",
         "subscription": data.get("subscription") or "normal",
+        "api_key": data.get("api_key") or os.environ.get("STEPFUN_API_KEY") or load_saved_api_key(),
     }
 
 
@@ -406,11 +429,11 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length)
             body = json.loads(raw.decode("utf-8") or "{}")
             auth = self.headers.get("authorization") or self.headers.get("Authorization")
-            if not auth:
-                self.send_error(401, "Missing Authorization header")
-                return
 
             config = load_config()
+            if not auth and not config.get("api_key"):
+                self.send_error(401, "Missing StepFun API key")
+                return
             messages = responses_to_messages(body)
             max_tokens = body.get("max_output_tokens") or body.get("max_tokens") or 4096
             upstream_body = {
@@ -440,12 +463,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {"error": str(exc)})
 
     def upstream_request(self, auth, config, upstream_body):
+        upstream_auth = f"Bearer {config['api_key']}" if config.get("api_key") else auth
         req = urllib.request.Request(
             config["upstream"],
             data=json.dumps(upstream_body, ensure_ascii=False).encode("utf-8"),
             method="POST",
             headers={
-                "Authorization": auth,
+                "Authorization": upstream_auth,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             },
@@ -507,11 +531,15 @@ class Handler(BaseHTTPRequestHandler):
         output = output_from_chat_message(message)
 
         for index, item in enumerate(output):
+            added_item = dict(item)
+            if added_item.get("type") == "message":
+                added_item["status"] = "in_progress"
+                added_item["content"] = []
             if not sse(self, "response.output_item.added", {
                 "type": "response.output_item.added",
                 "response_id": response_id,
                 "output_index": index,
-                "item": item,
+                "item": added_item,
             }):
                 return
             if item.get("type") == "message":
@@ -662,6 +690,55 @@ PY
   chmod 600 "$ADAPTER_CONFIG"
 }
 
+write_model_catalog() {
+  local model="$1"
+  MODEL_CATALOG_PATH="$MODEL_CATALOG" STEP_MODEL="$model" python3 <<'PYCATALOG'
+import json
+import os
+from pathlib import Path
+
+home = Path.home()
+catalog_path = Path(os.environ["MODEL_CATALOG_PATH"])
+model_slug = os.environ["STEP_MODEL"]
+cache_path = home / ".codex" / "models_cache.json"
+
+try:
+    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    models = cache.get("models") or []
+    base = next((m for m in models if m.get("slug") == "gpt-5.5"), None) or models[0]
+except Exception as exc:
+    raise SystemExit(f"Cannot build model catalog from {cache_path}: {exc}")
+
+model = dict(base)
+model["slug"] = model_slug
+model["display_name"] = "Step Router v1" if model_slug == "step-router-v1" else model_slug
+model["description"] = "StepFun model exposed through the local Codex adapter."
+model["priority"] = 1
+model["provider"] = "stepfun_codex_adapter"
+model["visibility"] = "list"
+model["supported_in_api"] = True
+model["context_window"] = 128000
+model["max_output_tokens"] = 8192
+model["supports_reasoning_summaries"] = False
+model["support_verbosity"] = False
+model["default_reasoning_level"] = "high"
+model["supported_reasoning_levels"] = [
+    {"effort": "low", "description": "Fast responses with lighter reasoning"},
+    {"effort": "medium", "description": "Balances speed and reasoning depth"},
+    {"effort": "high", "description": "Greater reasoning depth for coding tasks"},
+]
+if "base_instructions" in model:
+    model["base_instructions"] = model["base_instructions"].replace(
+        "You are Codex, a coding agent based on GPT-5.",
+        f"You are Codex, a coding agent running through StepFun {model_slug}.",
+    )
+
+catalog_path.parent.mkdir(parents=True, exist_ok=True)
+catalog_path.write_text(json.dumps({"models": [model]}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+catalog_path.chmod(0o644)
+PYCATALOG
+}
+
 configure_cc_switch_and_codex() {
   local subscription="$1"
   local model="$2"
@@ -677,6 +754,7 @@ configure_cc_switch_and_codex() {
   STEP_BASE_URL="$BASE_URL" \
   STEP_PROVIDER_ID="$PROVIDER_ID" \
   STEP_PROVIDER_NAME="$PROVIDER_NAME" \
+  STEP_MODEL_CATALOG="$MODEL_CATALOG" \
   python3 <<'PYCONFIG'
 import json
 import os
@@ -693,6 +771,7 @@ state_path = app_dir / "stepfun-codex-adapter-state.json"
 codex_dir = home / ".codex"
 config_path = codex_dir / "config.toml"
 auth_path = codex_dir / "auth.json"
+model_catalog = Path(os.environ["STEP_MODEL_CATALOG"])
 
 provider_id = os.environ["STEP_PROVIDER_ID"]
 provider_name = os.environ["STEP_PROVIDER_NAME"]
@@ -705,7 +784,8 @@ base_url = os.environ["STEP_BASE_URL"]
 app_type = "codex"
 now = int(time.time() * 1000)
 
-config = f'''model = "{model}"
+config = f'''model_catalog_json = "{model_catalog}"
+model = "{model}"
 model_provider = "stepfun_codex_adapter"
 model_reasoning_effort = "high"
 disable_response_storage = true
@@ -714,7 +794,7 @@ disable_response_storage = true
 name = "StepFun Codex Adapter"
 base_url = "{base_url}"
 wire_api = "responses"
-requires_openai_auth = true
+requires_openai_auth = false
 request_max_retries = 2
 stream_max_retries = 2
 stream_idle_timeout_ms = 300000
@@ -799,7 +879,7 @@ state.update({
 })
 write_json(state_path, state, 0o600)
 
-settings = {"auth": {"OPENAI_API_KEY": api_key}, "config": config}
+settings = {"auth": {"auth_mode": "apikey", "OPENAI_API_KEY": api_key}, "config": config}
 meta = {
     "commonConfigEnabled": True,
     "endpointAutoSelect": False,
@@ -865,11 +945,6 @@ if common_config:
 
 codex_dir.mkdir(parents=True, exist_ok=True)
 config_path.write_text(final_config + "\n", encoding="utf-8")
-auth = read_json(auth_path, {})
-if not isinstance(auth, dict):
-    auth = {}
-auth["OPENAI_API_KEY"] = api_key
-write_json(auth_path, auth, 0o600)
 PYCONFIG
 }
 
@@ -905,6 +980,7 @@ install_adapter() {
   backup_file "$DB" "$backup_dir"
 
   write_adapter_config "$subscription" "$model" "$upstream"
+  write_model_catalog "$model"
   write_adapter
   write_launch_agent
 
@@ -992,6 +1068,7 @@ if db.exists():
     con = sqlite3.connect(db)
     cur = current_provider(con)
     previous = state.get("previous_provider_id")
+    backup_dir = Path(state.get("backup_dir") or "")
     fallback = None
     if previous and provider_exists(con, previous):
         fallback = previous
@@ -1006,6 +1083,12 @@ if db.exists():
 
     con.execute("delete from provider_endpoints where app_type=? and provider_id=?", (app_type, provider_id))
     con.execute("delete from providers where app_type=? and id=?", (app_type, provider_id))
+    previous_settings = backup_dir / "previous_provider_settings_config.json"
+    if fallback and previous_settings.exists():
+        con.execute(
+            "update providers set settings_config=? where app_type=? and id=?",
+            (previous_settings.read_text(encoding="utf-8"), app_type, fallback),
+        )
     if cur == provider_id and fallback:
         set_current(con, fallback)
     con.commit()
@@ -1034,7 +1117,7 @@ uninstall_adapter() {
   ensure_python_and_sqlite
   stop_launch_agent
   restore_or_rewrite_codex
-  rm -f "$PLIST" "$ADAPTER" "$ADAPTER_CONFIG" "$STATE_FILE"
+  rm -f "$PLIST" "$ADAPTER" "$ADAPTER_CONFIG" "$MODEL_CATALOG" "$STATE_FILE"
   open -a "CC Switch" >/dev/null 2>&1 || true
   printf 'Uninstalled StepFun Codex Adapter.\n'
   printf 'Next: restart Codex App.\n'

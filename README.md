@@ -63,10 +63,10 @@ chmod +x install_stepfun_codex_adapter.sh
 
 - `~/.cc-switch/stepfun_codex_adapter.py`
 - `~/.cc-switch/stepfun-codex-adapter-config.json`
+- `~/.cc-switch/stepfun-codex-model-catalog.json`
 - `~/.cc-switch/stepfun-codex-adapter-state.json`
 - `~/.cc-switch/cc-switch.db`
 - `~/.codex/config.toml`
-- `~/.codex/auth.json`
 - `~/Library/LaunchAgents/com.stepfun.codex-adapter.plist`
 
 安装前会备份：
@@ -83,7 +83,7 @@ chmod +x install_stepfun_codex_adapter.sh
 
 ## API Key 存储
 
-脚本会把 StepFun API Key 写入本机的 CC Switch / Codex 配置，用于让 Codex 请求本地 adapter 时携带鉴权头。
+脚本会把 StepFun API Key 写入本机 CC Switch 的 `StepFun Codex Adapter` provider 配置。本地 adapter 会从 CC Switch 数据库读取 key 并转发给 StepFun；不会要求 Codex 进程设置 `OPENAI_API_KEY`，也不会把 StepFun key 写入 `~/.codex/auth.json`。
 
 不要把安装后的本地配置文件上传到公开仓库。
 
